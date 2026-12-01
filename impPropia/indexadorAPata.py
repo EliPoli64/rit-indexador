@@ -1,41 +1,143 @@
 import argparse
+import heapq
 import json
 import math
 import os
 import re
-import struct
+import shutil
 import sys
 import time
 from collections import defaultdict
 from datetime import datetime
 
-# por si se ejecuta desde raiz
-try:
-    from . import normalizar as norm
-except ImportError:
-    import normalizar as norm
+import normalizar as norm
+
+
+# varints y texto
+
+def wv(archivo, numero):
+    # entero base-128, 1 byte si < 128, 2 si < 16384, etc.
+    while True:
+        byte = numero & 0x7f
+        numero >>= 7
+        if numero:
+            archivo.write(bytes([byte | 0x80]))
+        else:
+            archivo.write(bytes([byte]))
+            return
+
+
+def rv(archivo):
+    desplazamiento = 0
+    resultado = 0
+    while True:
+        byte = archivo.read(1)
+        if not byte:
+            return None
+        resultado |= (byte[0] & 0x7f) << desplazamiento # 0111 1111
+        if not (byte[0] & 0x80):
+            return resultado
+        desplazamiento += 7
 
 
 def escribirTexto(archivo, texto):
     datos = texto.encode('utf-8')
-    archivo.write(struct.pack('<I', len(datos)))
+    wv(archivo, len(datos))
     archivo.write(datos)
 
 
 def leerTexto(archivo):
-    largo = struct.unpack('<I', archivo.read(4))[0]
+    largo = rv(archivo)
+    if largo is None:
+        return ''
     return archivo.read(largo).decode('utf-8', errors='replace')
 
 
-def construirIndice(rutaColeccion, rutaIndice, opciones, limite=0):
+# spimi
+
+def escribirBloque(ruta, postings):
+    # vuelca el dict en RAM como bloque ordenado por termino
+    with open(ruta, 'wb') as archivo:
+        for termino in sorted(postings):
+            escribirTexto(archivo, termino)
+            lista = postings[termino]
+            wv(archivo, len(lista))
+            for docId, tf in lista:
+                wv(archivo, docId)
+                wv(archivo, tf)
+
+
+def leerBloque(archivo):
+    # generador de (termino, [(docId, tf), ...]) en orden
+    while True:
+        termino = leerTexto(archivo)
+        if termino == '':
+            return
+        n = rv(archivo)
+        lista = [(rv(archivo), rv(archivo)) for _ in range(n)]
+        yield termino, lista
+
+
+def mezclarBloques(bloques, rutaPostings, rutaLexico):
+    # fusiona los bloques ordenados en el indice final con delta encoding
+    archivos = [open(b, 'rb') for b in bloques]
+    generadores = [leerBloque(a) for a in archivos]
+
+    # heap por (termino, indiceBloque, lista), el indice conserva el orden
+    # de docId dentro de cada termino al concatenar
+    heap = []
+    for i, generador in enumerate(generadores):
+        try:
+            termino, lista = next(generador)
+            heap.append((termino, i, lista))
+        except StopIteration:
+            pass
+    heapq.heapify(heap)
+
+    totalPostings = 0
+    with open(rutaPostings, 'wb') as fp, open(rutaLexico, 'wb') as fl:
+        while heap:
+            termino = heap[0][0]
+            listaTotal = []
+            while heap and heap[0][0] == termino:
+                _, i, lista = heapq.heappop(heap)
+                listaTotal.extend(lista)
+                try:
+                    siguiente, siguienteLista = next(generadores[i])
+                    heapq.heappush(heap, (siguiente, i, siguienteLista))
+                except StopIteration:
+                    pass
+
+            escribirTexto(fl, termino)
+            wv(fl, len(listaTotal))
+            wv(fl, fp.tell())
+
+            anterior = 0
+            for docId, tf in listaTotal:
+                wv(fp, docId - anterior)  # delta: ahorra bytes
+                wv(fp, tf)
+                anterior = docId
+            totalPostings += len(listaTotal)
+
+    for archivo in archivos:
+        archivo.close()
+    return totalPostings
+
+
+# construccion
+
+def construirIndice(rutaColeccion, rutaIndice, opciones, bloqueDocs=10000, limite=0):
     inicio = time.time()
     os.makedirs(rutaIndice, exist_ok=True)
+    temporal = os.path.join(rutaIndice, '_tmp')
+    if os.path.isdir(temporal):
+        shutil.rmtree(temporal)
+    os.makedirs(temporal)
 
     archivos = []
     for root, dirs, files in os.walk(rutaColeccion):
         dirs.sort()
         for nombre in sorted(files):
-            # si es txt, metalo
             if nombre.endswith('.txt'):
                 archivos.append(os.path.join(root, nombre))
     archivos.sort()
@@ -43,6 +145,7 @@ def construirIndice(rutaColeccion, rutaIndice, opciones, limite=0):
         archivos = archivos[:limite]
 
     postings = defaultdict(list)
+    bloques = []
     docs = []
     tokensTotales = 0
     saltados = 0
@@ -75,28 +178,40 @@ def construirIndice(rutaColeccion, rutaIndice, opciones, limite=0):
         tokensTotales += len(tokens)
         idiomas[idioma] += 1
 
+        # volcar a disco cada bloqueDocs para no llenar la ram
+        if len(docs) % bloqueDocs == 0:
+            bloques.append(os.path.join(temporal, f'bloque_{len(bloques):05d}.bin'))
+            escribirBloque(bloques[-1], postings)
+            postings = defaultdict(list)
+
         if len(docs) % 100 == 0:
             print(f'{len(docs)} docs, {tokensTotales} tokens', file=sys.stderr)
 
-    totalPostings = 0
-    with open(os.path.join(rutaIndice, 'postings.bin'), 'wb') as fp, \
-            open(os.path.join(rutaIndice, 'lexico.bin'), 'wb') as fl:
-        for termino in sorted(postings):
-            lista = postings[termino]
-            escribirTexto(fl, termino)
-            fl.write(struct.pack('<II', len(lista), fp.tell()))
-            for docId, tf in lista:
-                fp.write(struct.pack('<II', docId, tf))
-            totalPostings += len(lista)
+    if postings:
+        bloques.append(os.path.join(temporal, f'bloque_{len(bloques):05d}.bin'))
+        escribirBloque(bloques[-1], postings)
+
+    rutaPostings = os.path.join(rutaIndice, 'postings.bin')
+    rutaLexico = os.path.join(rutaIndice, 'lexico.bin')
+    if bloques:
+        totalPostings = mezclarBloques(bloques, rutaPostings, rutaLexico)
+    else:
+        open(rutaPostings, 'wb').close()
+        open(rutaLexico, 'wb').close()
+        totalPostings = 0
 
     with open(os.path.join(rutaIndice, 'docs.bin'), 'wb') as archivo:
-        archivo.write(b'DESCL3\x00\x00' + struct.pack('<I', len(docs)))
+        archivo.write(b'APATA3\x00\x00')
+        wv(archivo, len(docs))
         for url, titulo, fecha, largo, idioma, relativa in docs:
             escribirTexto(archivo, url)
             escribirTexto(archivo, titulo)
             escribirTexto(archivo, fecha)
-            archivo.write(struct.pack('<IB', largo, ('es', 'en', 'pt', 'otro').index(idioma)))
+            wv(archivo, largo)
+            archivo.write(bytes([('es', 'en', 'pt', 'otro').index(idioma)]))
             escribirTexto(archivo, relativa)
+
+    shutil.rmtree(temporal, ignore_errors=True)
 
     duracion = time.time() - inicio
     stats = {
@@ -104,45 +219,58 @@ def construirIndice(rutaColeccion, rutaIndice, opciones, limite=0):
         'fechaIndexado': datetime.now().isoformat(timespec='seconds'),
         'N': len(docs),
         'tokens': tokensTotales,
-        'vocabulario': len(postings),
+        'vocabulario': len(postings) if not bloques else _contarTerminos(rutaLexico),
         'postings': totalPostings,
         'avgdl': (tokensTotales / len(docs)) if docs else 0,
         'saltados': saltados,
         'idiomas': dict(idiomas),
         'tiempo': duracion,
+        'bloques': len(bloques),
         'opciones': opciones,
     }
     with open(os.path.join(rutaIndice, 'stats.json'), 'w', encoding='utf-8') as archivo:
         json.dump(stats, archivo, ensure_ascii=False, indent=2)
 
     print(f'indexado: {len(docs)} docs, {tokensTotales} tokens, '
-          f'{len(postings)} terminos, {totalPostings} postings, '
+          f'{stats["vocabulario"]} terminos, {totalPostings} postings, '
           f'{duracion:.1f}s, saltados={saltados}')
     return stats
 
+
+def _contarTerminos(rutaLexico):
+    total = 0
+    with open(rutaLexico, 'rb') as archivo:
+        while leerTexto(archivo) != '':
+            rv(archivo)  # df
+            rv(archivo)  # offset
+            total += 1
+    return total
+
+
+# lectura y busqueda
 
 def cargarIndice(rutaIndice):
     lexico = {}
     with open(os.path.join(rutaIndice, 'lexico.bin'), 'rb') as archivo:
         while True:
-            datos = archivo.read(4)
-            if not datos:
+            termino = leerTexto(archivo)
+            if termino == '':
                 break
-            largo = struct.unpack('<I', datos)[0]
-            termino = archivo.read(largo).decode('utf-8')
-            df, offset = struct.unpack('<II', archivo.read(8))
+            df = rv(archivo)
+            offset = rv(archivo)
             lexico[termino] = (df, offset)
 
     docs = []
     with open(os.path.join(rutaIndice, 'docs.bin'), 'rb') as archivo:
-        magia, cantidad = struct.unpack('<8sI', archivo.read(12))
-        if magia != b'DESCL3\x00\x00':
+        if archivo.read(8) != b'APATA3\x00\x00':
             raise ValueError('indice viejo o corrupto: volver a ejecutar "indexar"')
+        cantidad = rv(archivo)
         for _ in range(cantidad):
             url = leerTexto(archivo)
             titulo = leerTexto(archivo)
             fecha = leerTexto(archivo)
-            largo, codigo = struct.unpack('<IB', archivo.read(5))
+            largo = rv(archivo)
+            codigo = archivo.read(1)[0]
             relativa = leerTexto(archivo)
             docs.append((url, titulo, fecha, largo, ('es', 'en', 'pt', 'otro')[codigo], relativa))
 
@@ -157,7 +285,6 @@ def buscar(rutaIndice, consulta, opciones, topk=10):
     puntajes = defaultdict(float)
 
     with open(os.path.join(rutaIndice, 'postings.bin'), 'rb') as postings:
-        # se puede usar OR en la consulta
         for grupo in re.split(r'\s+OR\s+', consulta, flags=re.IGNORECASE):
             terminos = norm.normalizarTexto(grupo, opciones)
             terminos = [t for t in terminos if t]
@@ -172,10 +299,11 @@ def buscar(rutaIndice, consulta, opciones, topk=10):
                 df, offset = lexico[termino]
                 postings.seek(offset)
                 lista = {}
+                anterior = 0
                 for _ in range(df):
-                    # 2 enteros, little endian
-                    docId, tf = struct.unpack('<II', postings.read(8))
-                    lista[docId] = tf
+                    anterior += rv(postings)  # delta
+                    tf = rv(postings)
+                    lista[anterior] = tf
                 listas.append((df, lista))
 
             if not listas:
@@ -221,7 +349,8 @@ def main():
     if args.comando == 'indexar':
         norm.cargarThesaurus(ruta(config['thesaurus']['ruta']))
         coleccion = ruta(args.coleccion or config['coleccion']['rutaColeccion'])
-        construirIndice(coleccion, rutaIndice, config['normalizacion'], args.limite)
+        construirIndice(coleccion, rutaIndice, config['normalizacion'],
+                        config['indexador']['bloqueDocs'], args.limite)
         return
 
     if not args.consulta:
