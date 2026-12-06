@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Proyecto Maven del indexador, para abrirlo en NetBeans (File > Open Project > indexador) -->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>crawlerrit</groupId>
+    <artifactId>indexador</artifactId>
+    <version>1.0</version>
+    <packaging>jar</packaging>
+
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.release>21</maven.compiler.release>
+        <exec.mainClass>Indexador</exec.mainClass>
+        <!-- Al correr desde NetBeans, ejecutar desde la raíz del repo para que
+             las rutas por defecto (HTMLs/ e indice/) funcionen -->
+        <exec.workingdir>${project.basedir}/..</exec.workingdir>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.apache.lucene</groupId>
+            <artifactId>lucene-core</artifactId>
+            <version>10.6.0</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <!-- El código vive en indexador/src en vez de src/main/java -->
+        <sourceDirectory>src</sourceDirectory>
+        <directory>clases/maven</directory>
+    </build>
+</project>
