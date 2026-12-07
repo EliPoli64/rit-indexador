@@ -25,6 +25,11 @@ output/*
 indexLucene/
 indexAPata/
 
+# Apache Lucene
+indice/
+indice2/
+indiceLucene/
+
 # otros
 *.log
 logs/
