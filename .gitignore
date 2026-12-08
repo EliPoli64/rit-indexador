@@ -40,6 +40,10 @@ logs/
 .ignore
 .tmp/
 *.md
+recursos/
+thesaurus.txt
+thesaurus-v2.txt
+impLucene/LuceneIndexador/src/stopwords-*.txt
 !README.md
 .vscode/
 .DS_Store
