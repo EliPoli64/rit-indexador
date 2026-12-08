@@ -41,14 +41,15 @@ public class Indexador {
   public static void main(String[] args) throws Exception {
     String uso =
         "java Indexador [-index RUTA_INDICE] [-docs RUTA_DOCS] "
-            + "[-thesaurus RUTA] [-update]\n\n"
+            + "[-config RUTA_CONFIG] [-thesaurus RUTA] [-update]\n\n"
             + "Indexa los documentos en RUTA_DOCS (default: HTMLs2) y crea un índice "
-            + "de Lucene en RUTA_INDICE (default: indice2). Aplica la misma "
-            + "normalización que impPropia/normalizar.py; el tesauro se lee de "
-            + "RUTA (default: thesaurus.txt)";
+            + "de Lucene en RUTA_INDICE (default: indice2). Aplica las políticas de "
+            + "normalización de RUTA_CONFIG (default: config/indexer.conf). "
+            + "-thesaurus permite reemplazar el tesauro del archivo de configuración";
     String rutaIndice = "indice2";
     String rutaDocs = "HTMLs2";
-    String rutaThesaurus = "thesaurus.txt";
+    String rutaConfig = "config/indexer.conf";
+    String rutaThesaurus = null;
     boolean crear = true;
     for (int i = 0; i < args.length; i++) {
       switch (args[i]) {
@@ -57,6 +58,9 @@ public class Indexador {
           break;
         case "-docs":
           rutaDocs = args[++i];
+          break;
+        case "-config":
+          rutaConfig = args[++i];
           break;
         case "-thesaurus":
           rutaThesaurus = args[++i];
@@ -89,7 +93,10 @@ public class Indexador {
     try {
       System.out.println("Indexando en el directorio '" + rutaIndice + "'...");
 
-      Normalizador normalizador = new Normalizador(Paths.get(rutaThesaurus));
+      Configuracion configuracion = Configuracion.cargar(
+          Paths.get(rutaConfig),
+          rutaThesaurus == null ? null : Paths.get(rutaThesaurus));
+      Normalizador normalizador = new Normalizador(configuracion);
       Directory dir = FSDirectory.open(Paths.get(rutaIndice));
       Analyzer analizador = new WhitespaceAnalyzer();
       IndexWriterConfig iwc = new IndexWriterConfig(analizador);

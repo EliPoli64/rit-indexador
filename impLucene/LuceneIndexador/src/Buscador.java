@@ -30,14 +30,17 @@ public class Buscador {
 
   public static void main(String[] args) throws Exception {
     String uso =
-        "java Buscador [-index RUTA_INDICE] [-thesaurus RUTA] [-topk N] CONSULTA\n\n"
+        "java Buscador [-index RUTA_INDICE] [-config RUTA_CONFIG] "
+            + "[-thesaurus RUTA] [-topk N] CONSULTA\n\n"
             + "Busca en el índice Lucene (default: indice2). La consulta se normaliza "
-            + "con el mismo pipeline de impPropia/normalizar.py. Los términos de cada "
-            + "grupo se combinan con AND y los grupos separados por OR con OR.\n"
+            + "con las políticas de RUTA_CONFIG (default: config/indexer.conf). Los "
+            + "términos de cada grupo se combinan con AND y los grupos separados por "
+            + "OR con OR.\n"
             + "Ejemplo: java Buscador -index indice2 intervencion estados unidos";
 
     String rutaIndice = "indice2";
-    String rutaThesaurus = "thesaurus.txt";
+    String rutaConfig = "config/indexer.conf";
+    String rutaThesaurus = null;
     int topk = 10;
     StringBuilder consulta = new StringBuilder();
 
@@ -45,6 +48,9 @@ public class Buscador {
       switch (args[i]) {
         case "-index":
           rutaIndice = args[++i];
+          break;
+        case "-config":
+          rutaConfig = args[++i];
           break;
         case "-thesaurus":
           rutaThesaurus = args[++i];
@@ -79,7 +85,10 @@ public class Buscador {
       return;
     }
 
-    Normalizador normalizador = new Normalizador(Paths.get(rutaThesaurus));
+    Configuracion configuracion = Configuracion.cargar(
+        Paths.get(rutaConfig),
+        rutaThesaurus == null ? null : Paths.get(rutaThesaurus));
+    Normalizador normalizador = new Normalizador(configuracion);
     Query query = construirConsulta(consulta.toString(), normalizador);
     if (query == null) {
       System.out.println("La consulta no produjo términos después de la normalización");

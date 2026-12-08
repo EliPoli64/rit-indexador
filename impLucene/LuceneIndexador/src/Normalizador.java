@@ -38,10 +38,6 @@ public class Normalizador {
 
   private record Cabecera(String url, String titulo, String fecha, String cuerpo) {}
 
-  private static final int LONGITUD_MINIMA = 2;
-  private static final int ANIO_MIN = 1000;
-  private static final int ANIO_MAX = 2040;
-
   private static final Set<String> CONECTORES =
       Set.of("de", "del", "la", "el", "los", "las", "al", "y", "o");
 
@@ -99,6 +95,7 @@ public class Normalizador {
   private static final Pattern TOKEN_FECHA =
       Pattern.compile("\\d{4}-\\d{2}-\\d{2}|\\d{4}-\\d{4}");
 
+  private final Configuracion cfg;
   private final Set<String> stopwordsEs;
   private final Set<String> stopwordsEn;
   private final Set<String> stopwordsPt;
@@ -113,7 +110,12 @@ public class Normalizador {
   private final EnglishStemmer stemmerEn = new EnglishStemmer();
   private final PortugueseStemmer stemmerPt = new PortugueseStemmer();
 
-  public Normalizador(Path rutaThesaurus) throws IOException {
+  private final Map<String, String> lemasEs = new HashMap<>();
+  private final Map<String, String> lemasEn = new HashMap<>();
+  private final Map<String, String> lemasPt = new HashMap<>();
+
+  public Normalizador(Configuracion cfg) throws IOException {
+    this.cfg = cfg;
     stopwordsEs = cargarStopwords("/stopwords-es.txt");
     stopwordsEn = cargarStopwords("/stopwords-en.txt");
     stopwordsPt = cargarStopwords("/stopwords-pt.txt");
@@ -133,12 +135,21 @@ public class Normalizador {
     otrosPt.addAll(stopwordsEn);
     distintivasPt.removeAll(otrosPt);
 
-    cargarThesaurus(rutaThesaurus);
+    if (cfg.lematizacion()) {
+      cargarLemas(lemasEs, "/lemas-es.tsv");
+      cargarLemas(lemasEn, "/lemas-en.tsv");
+      cargarLemas(lemasPt, "/lemas-pt.tsv");
+    }
+    if (cfg.thesaurus()) {
+      cargarThesaurus();
+    }
   }
 
   public Documento normalizarDocumento(Path archivo) throws IOException {
     Cabecera cabecera = leerCabecera(leerTexto(archivo));
-    String idioma = detectarIdioma(cabecera.cuerpo);
+    String idioma = "auto".equals(cfg.idioma())
+        ? detectarIdioma(cabecera.cuerpo)
+        : cfg.idioma();
     List<String> tokens = normalizarTexto(cabecera.cuerpo, idioma);
     return new Documento(tokens, idioma, cabecera.url, cabecera.titulo, cabecera.fecha);
   }
@@ -146,23 +157,26 @@ public class Normalizador {
   public List<String> normalizarTexto(String texto, String idioma) {
     texto = quitarAcentos(texto.toLowerCase(Locale.ROOT));
     texto = CORCHETES.matcher(texto).replaceAll("");
-    texto = limpiarBoilerplate(texto);
+    if (cfg.limpiezaBoilerplate()) {
+      texto = limpiarBoilerplate(texto);
+    }
     texto = colapsarSiglas(texto);
 
     if (idioma == null) {
-      idioma = detectarIdioma(texto);
+      idioma = "auto".equals(cfg.idioma()) ? detectarIdioma(texto) : cfg.idioma();
     }
-    texto = normalizarFechas(texto, idioma);
+    if (cfg.fechas()) {
+      texto = normalizarFechas(texto, idioma);
+    }
     texto = normalizarNumeros(texto);
 
     List<String> tokens = tokenizar(texto);
-    Set<String> stopwords = stopwordsDe(idioma);
-    boolean stemizar = !"otro".equals(idioma);
+    Set<String> stopwords = cfg.stopwords() ? stopwordsDe(idioma) : Set.of();
     List<String> resultado = new ArrayList<>();
 
     for (int i = 0; i < tokens.size(); ) {
       String token = tokens.get(i);
-      Frase frase = buscarFrase(tokens, i);
+      Frase frase = cfg.thesaurus() ? buscarFrase(tokens, i) : null;
       if (frase != null) {
         resultado.add(frase.canonico);
         i += frase.tokens.length;
@@ -177,15 +191,19 @@ public class Normalizador {
       if (stopwords.contains(token)) {
         continue;
       }
-      String canonico = thesaurus.get(token);
-      if (canonico != null) {
-        resultado.add(canonico);
+      if (cfg.thesaurus()) {
+        String canonico = thesaurus.get(token);
+        if (canonico != null) {
+          resultado.add(canonico);
+          continue;
+        }
+      }
+      if (token.length() < cfg.longitudMinima()) {
         continue;
       }
-      if (token.length() < LONGITUD_MINIMA) {
-        continue;
-      }
-      if (stemizar) {
+      if (cfg.lematizacion() && !"otro".equals(idioma)) {
+        token = lematizar(idioma, token);
+      } else if (cfg.stemming() && !"otro".equals(idioma)) {
         token = stem(idioma, token);
       }
       if (!token.isEmpty()) {
@@ -212,6 +230,34 @@ public class Normalizador {
       }
     }
     return null;
+  }
+
+  private String lematizar(String idioma, String token) {
+    Map<String, String> lemas = switch (idioma) {
+      case "en" -> lemasEn;
+      case "pt" -> lemasPt;
+      case "es" -> lemasEs;
+      default -> Map.of();
+    };
+    return lemas.getOrDefault(token, token);
+  }
+
+  private static void cargarLemas(Map<String, String> destino, String recurso)
+      throws IOException {
+    InputStream entrada = Normalizador.class.getResourceAsStream(recurso);
+    if (entrada == null) {
+      throw new IOException("no se encontró el recurso " + recurso);
+    }
+    try (BufferedReader lector =
+             new BufferedReader(new InputStreamReader(entrada, StandardCharsets.UTF_8))) {
+      String linea;
+      while ((linea = lector.readLine()) != null) {
+        int separador = linea.indexOf('\t');
+        if (separador > 0 && separador < linea.length() - 1) {
+          destino.put(linea.substring(0, separador), linea.substring(separador + 1));
+        }
+      }
+    }
   }
 
   private Set<String> stopwordsDe(String idioma) {
@@ -421,13 +467,16 @@ public class Normalizador {
   }
 
   private String normalizarNumeros(String texto) {
+    if ("conservar".equals(cfg.numeros())) {
+      return texto;
+    }
     texto = NUMERO_AGRUPADO.matcher(texto).replaceAll("<num>");
     return reemplazar(NUMERO, texto, m -> {
       String token = m.group();
       if (token.length() == 4) {
         try {
           int valor = Integer.parseInt(token);
-          if (valor >= ANIO_MIN && valor <= ANIO_MAX) {
+          if (valor >= cfg.anioMin() && valor <= cfg.anioMax()) {
             return token;
           }
         } catch (NumberFormatException e) {
@@ -438,7 +487,8 @@ public class Normalizador {
     });
   }
 
-  private void cargarThesaurus(Path ruta) throws IOException {
+  private void cargarThesaurus() throws IOException {
+    Path ruta = cfg.rutaThesaurus();
     if (ruta == null || !Files.exists(ruta)) {
       return;
     }

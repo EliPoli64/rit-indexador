@@ -12,6 +12,7 @@ from nltk.stem import SnowballStemmer
 RUTA_RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUTA_CONFIG_DEFECTO = os.path.join(RUTA_RAIZ, "config", "indexer.conf")
 RUTA_THESAURUS_DEFECTO = os.path.join(RUTA_RAIZ, "thesaurus.txt")
+RUTA_LEMAS = os.path.join(RUTA_RAIZ, "recursos")
 
 IDIOMAS = ("es", "en", "pt")
 NOMBRES_NLTK = {"es": "spanish", "en": "english", "pt": "portuguese"}
@@ -67,6 +68,7 @@ patronNumero = re.compile(r'(?<![\w-])\d+(?![\w-])')
 opcionesDefault = {
     'stopwords': True,
     'stemming': True,
+    'lematizacion': False,
     'thesaurus': True,
     'fechas': True,
     'numeros': 'agrupar',
@@ -111,6 +113,34 @@ lematizador = stemmers['es']  # compatibilidad
 @lru_cache(maxsize=500000)
 def _stem(idioma: str, token: str) -> str:
     return stemmers[idioma].stem(token)
+
+
+_lemasPorIdioma = {}
+
+
+def cargarLemas(idioma: str) -> dict:
+    """Carga el diccionario de lemas del idioma desde recursos/lemas-*.tsv."""
+    if idioma in _lemasPorIdioma:
+        return _lemasPorIdioma[idioma]
+    ruta = os.path.join(RUTA_LEMAS, f"lemas-{idioma}.tsv")
+    lemas = {}
+    if os.path.exists(ruta):
+        with open(ruta, 'r', encoding='utf-8') as archivo:
+            for linea in archivo:
+                linea = linea.rstrip('\n')
+                if '\t' not in linea:
+                    continue
+                forma, lema = linea.split('\t', 1)
+                if forma and lema:
+                    lemas[forma] = lema
+    _lemasPorIdioma[idioma] = lemas
+    return lemas
+
+
+def _lema(idioma: str, token: str) -> str:
+    if idioma not in IDIOMAS:
+        return token
+    return cargarLemas(idioma).get(token, token)
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +459,9 @@ def normalizarTexto(texto: str, opciones: dict = None, idioma: str = None) -> li
         if len(token) < longitudMinima:
             continue
 
-        if opciones['stemming'] and idioma != 'otro':
+        if opciones['lematizacion'] and idioma in IDIOMAS:
+            token = _lema(idioma, token)
+        elif opciones['stemming'] and idioma != 'otro':
             token = _stem(idioma, token)
 
         if token:
